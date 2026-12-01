@@ -79,7 +79,8 @@
     {error, Reason}             |
     {pid_stats, OsPid, WallMs, HaveRusage, UtimeUs, StimeUs, MaxrssKb} | // Sent just before
                                      // the exit_status below, only if `stats` was requested
-    {exit_status, OsPid, Status}    // OsPid terminated with Status
+    {exit_status, OsPid, Status} |  // OsPid terminated with Status
+    {group_cleanup_failed, OsPid, Status} // Group termination unconfirmed
 
   Reason = atom() | string()
   OsPid  = integer()
@@ -335,10 +336,25 @@ int main(int argc, char* argv[])
   sigaddset(&sigchld_mask, SIGCHLD);
 
   // Main processing loop
+  auto next_group_check = std::chrono::steady_clock::now();
   while (!terminated) {
 
     double  wakeup = SLEEP_TIMEOUT_SEC;
     TimeVal now(TimeVal::NOW);
+
+    // SIGCHLD does not report the deaths of unrelated grandchildren. Also,
+    // continuous output/commands can keep poll from ever timing out.
+    bool group_checks = false;
+    for (auto& it : children)
+      if (it.second.kill_group) { group_checks = true; break; }
+    if (group_checks) {
+      auto tick = std::chrono::steady_clock::now();
+      if (tick >= next_group_check) {
+        next_group_check = tick + std::chrono::milliseconds(100);
+        if (check_children(now, terminated, pipe_valid) < 0) break;
+      }
+      wakeup = 0.1;
+    }
 
     fdhandler.clear();
     fdhandler.append_read_fd(eis.read_handle(), FdType::COMMAND);  // Erlang communication pipe
@@ -998,7 +1014,9 @@ int finalize()
 
       fdhandler.clear();
       fdhandler.append_read_fd(sigchld_pipe[0], FdType::SIGCHILD, true);
-      auto ts = deadline - timeout;
+      // Revisit stop/cleanup deadlines even without SIGCHLD from descendants.
+      TimeVal ts(0, 100000);
+      if (deadline - timeout < ts) ts = deadline - timeout;
       while ((cnt = fdhandler.wait_for_event(ts)) < 0 && errno == EINTR);
 
       if (cnt < 0) {
@@ -1010,6 +1028,7 @@ int finalize()
           if (!process_sigchld())
             break;
       }
+      break; // Re-check children and their deadlines in the outer loop.
     }
   }
 

@@ -50,10 +50,9 @@ enum class FdType {
 #include <set>
 #include <optional>
 #include <sstream>
+#include <chrono>
 
-#if defined(USE_POLL) && USE_POLL > 0
 #include <vector>
-#endif
 
 #if defined(__CYGWIN__) || defined(__WIN32) || defined(__APPLE__) \
    || (defined(__sun) && defined(__SVR4))
@@ -477,6 +476,10 @@ struct CmdInfo {
                                        // kill as a normal/clean exit.
   int             kill_timeout;        // Pid shutdown interval in sec before it's killed with SIGKILL
   bool            kill_group;          // Indicates if at exit (any exit) the whole group needs to be killed
+  bool            group_exited = false; // Leader exit observed with WNOWAIT; PID still reserved
+  bool            group_cleanup_failed = false;
+  int             group_signal = 0;    // Last group termination signal attempted (TERM/KILL)
+  std::chrono::steady_clock::time_point group_deadline; // Grace / confirmation deadline
   bool            graph_group = false; // Indicates this pid is part of a graph's process group:
                                        // on *abnormal* exit only (signaled, or non-zero exit code),
                                        // kill the rest of the group. Unlike kill_group, does NOT
@@ -643,7 +646,7 @@ bool    process_pid_input(CmdInfo& ci);
 void    process_pid_output(CmdInfo& ci, int stream_id, int maxsize = 4096);
 int     send_ok(int transId, long value = -1);
 int     send_pid(int transId, pid_t pid);
-int     send_pid_status_term(const PidStatusT& stat);
+int     send_pid_status_term(const PidStatusT& stat, bool cleanup_failed = false);
 int     send_pid_stats_term(pid_t pid, int64_t wall_ms, bool have_rusage, const struct rusage& ru);
 int     send_error_str(int transId, bool asAtom, const char* fmt, ...);
 int     send_pid_list(int transId, const MapChildrenT& children);

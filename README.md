@@ -1074,7 +1074,34 @@ exec:run("echo Test\necho ERR 1>&2", [sync, stdout, stderr]).
 Passing `{group, 0}` makes the parent process the leader of a new process group.
 The value returned as the process identifier for the given process can be used in
 other commands as the group identifier if you want them to belong to the same
-process group. E.g.:
+process group.
+
+With `kill_group`, a newly spawned group leader is retained until cleanup is
+confirmed. erlexec sends `SIGTERM` to the group, waits up to `kill_timeout`
+seconds (default 5) if members remain, then sends `SIGKILL` if necessary.
+The terminal notification is delayed until the group is absent; the original
+leader exit status is preserved (existing explicit-stop status semantics are
+unchanged). A group still present after a further bounded confirmation interval
+(5 seconds), or a group whose identity cannot be safely established, is reported
+as `{group_cleanup_failed, Status}` instead of normal completion. `Status` is the
+original native wait status, or `-1` if unknown. Synchronous execution returns
+`{error, [{group_cleanup_failed, Status} | Output]}` in that case; monitored or
+linked execution uses the same failure reason.
+
+Without an explicit `group`, `kill_group` creates an independent group. The
+option requires a child launched by erlexec and `waitid(WNOWAIT)` support; it
+cannot safely guarantee cleanup for an externally managed PID. Use `{group, 0}`
+for an exclusively owned group. Commands explicitly joining a shared group
+should not independently request `kill_group` unless killing that entire group
+is intended. A process group is not a containment boundary for processes which
+leave it. Permission errors, persistent unreaped zombies, restricted process
+visibility or a recycled PGID during the final read-only check may result in an
+unconfirmed outcome. Linux and macOS use process-table queries only to avoid
+waiting the full grace interval when no other members are visible; group
+absence, not the query or signal delivery, is the confirmation criterion.
+Other platforms may wait the full grace and confirmation intervals.
+
+E.g.:
 
 ```erlang
 % In the following scenario the process P0 will create a new process group
