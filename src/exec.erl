@@ -2341,16 +2341,23 @@ test_kill_group_owner_death() ->
   end.
 
 test_kill_group_custom_stop() ->
+  PidFile = temp_file(),
+  KillCmd = lists:flatten(["echo $$ > ", shell_quote(PidFile),
+                           "; kill -USR1 $CHILD_PID; exec sleep 8"]),
   {ok, Leader, Gid} = exec:run(["/bin/sh", "-c", "trap 'echo custom; exit 7' USR1; echo ready; read go"],
     [stdin, stdout, monitor, kill_group, {kill_timeout, 1}, {timeout, 12000},
-     {kill, "kill -USR1 $CHILD_PID"}]),
+     {kill, KillCmd}]),
   try
     ?receiveBytes({stdout, Gid, <<"ready\n">>}, 5000),
+    Started = erlang:monotonic_time(millisecond),
     ok = exec:stop(Gid),
     ?receiveBytes({stdout, Gid, <<"custom\n">>}, 5000),
-    ?receivePattern({'DOWN', Gid, process, Leader, {exit_status, 1792}}, 5000)
+    ?receivePattern({'DOWN', Gid, process, Leader, {exit_status, 1792}}, 5000),
+    ?assertNot(os_pid_running(read_pid_file(PidFile))),
+    ?assert(erlang:monotonic_time(millisecond) - Started >= 900)
   after
-    release_group_test_child(Leader)
+    release_group_test_child(Leader),
+    file:delete(PidFile)
   end.
 
 release_group_test_child(Pid) ->

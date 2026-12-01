@@ -478,7 +478,7 @@ struct CmdInfo {
   bool            kill_group;          // Indicates if at exit (any exit) the whole group needs to be killed
   bool            group_exited = false; // Leader exit observed with WNOWAIT; PID still reserved
   bool            group_cleanup_failed = false;
-  int             group_signal = 0;    // Last group termination signal attempted (TERM/KILL)
+  int             group_signal = 0;    // Cleanup phase (TERM/KILL)
   std::chrono::steady_clock::time_point group_deadline; // Grace / confirmation deadline
   std::chrono::steady_clock::time_point group_next_check;
   bool            graph_group = false; // Indicates this pid is part of a graph's process group:

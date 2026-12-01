@@ -1784,35 +1784,56 @@ static bool group_has_no_live_members(const CmdInfo& ci)
 #endif
 }
 
+// A custom stop command receives the numeric CHILD_PID. Keep that PID
+// reserved until the direct helper exits, and never signal a reaped helper.
+static bool kill_helper_exited(const CmdInfo& ci, bool force)
+{
+  const pid_t pid = ci.kill_cmd_pid;
+  if (pid <= 0 || exited_children.count(pid)) return true;
+  int status = 0;
+  pid_t ret;
+  do { ret = waitpid(pid, &status, WNOHANG); } while (ret < 0 && errno == EINTR);
+  if (ret == pid && (WIFEXITED(status) || WIFSIGNALED(status))) {
+    add_exited_child(pid, status);
+    return true;
+  }
+  if (force && ret == 0)
+    erl_exec_kill(pid, SIGKILL, SRCLOC);
+  return false;
+}
+
 // A direct child's PID stays reserved until reap. For a joined group, the
 // unreaped child must still be a member to pin the group. Keep the anchor
 // through the final signal and every confirmation attempt.
 static void advance_group_cleanup(CmdInfo& ci)
 {
+  auto now = std::chrono::steady_clock::now();
+  if (now < ci.group_next_check) return;
   const pid_t gid = ci.cmd_gid;
   const bool safe = gid > 1 && gid != getpgrp() &&
                     (owned_group(ci) || getpgid(ci.cmd_pid) == gid);
   bool confirmed = group_absent(gid);
-  auto now = std::chrono::steady_clock::now();
   if (safe && !confirmed) {
-    if (now < ci.group_next_check) return;
     if (ci.group_signal == 0) {
       if (kill_child(-gid, SIGTERM, 0, false) < 0)
         DEBUG(debug, "SIGTERM to group %d failed; still checking for exit", gid);
       record_group_signal(ci, SIGTERM);
     }
     confirmed = group_has_no_live_members(ci);
-    now = std::chrono::steady_clock::now();
-    if (!confirmed) {
-      if (now >= ci.group_deadline && ci.group_signal == SIGTERM) {
-        if (kill_child(-gid, SIGKILL, 0, false) < 0)
-          DEBUG(debug, "SIGKILL to group %d failed; still checking for exit", gid);
-        record_group_signal(ci, SIGKILL);
-      }
-      if (now < ci.group_deadline) {
-        ci.group_next_check = now + std::chrono::milliseconds(100);
-        return;
-      }
+  }
+
+  bool helper_done = kill_helper_exited(ci, false);
+  now = std::chrono::steady_clock::now();
+  if ((safe && !confirmed) || !helper_done) {
+    if (now >= ci.group_deadline && ci.group_signal != SIGKILL) {
+      if (safe && !confirmed && kill_child(-gid, SIGKILL, 0, false) < 0)
+        DEBUG(debug, "SIGKILL to group %d failed; still checking for exit", gid);
+      if (!helper_done) helper_done = kill_helper_exited(ci, true);
+      record_group_signal(ci, SIGKILL);
+    }
+    if (now < ci.group_deadline && ((safe && !confirmed) || !helper_done)) {
+      ci.group_next_check = now + std::chrono::milliseconds(100);
+      return;
     }
   }
 
@@ -1821,7 +1842,8 @@ static void advance_group_cleanup(CmdInfo& ci)
   if (ret == 0) return;
   // After releasing the anchor only an absence probe is safe. This also
   // lets platforms without a complete process query confirm an empty group.
-  ci.group_cleanup_failed = ret != ci.cmd_pid || !(confirmed || group_absent(gid));
+  ci.group_cleanup_failed = ret != ci.cmd_pid || !helper_done ||
+                            !(confirmed || group_absent(gid));
   add_exited_child(ci.cmd_pid, status);
 }
 

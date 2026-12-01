@@ -1097,8 +1097,12 @@ Without an explicit `group`, `kill_group` creates an independent group, or
 uses the session group created by a PTY. The option requires a child launched
 by erlexec and `waitid(WNOWAIT)` support. Use `{group, 0}` for a new group.
 A command launched into a shared group stops its own PID first and cleans up
-the group at exit only if erlexec can still verify its membership. A process
-that deliberately leaves the group is outside this cleanup.
+the group at exit only if erlexec can still verify its membership. Do not add
+unrelated members to a group during cleanup. Processes that deliberately
+leave the group or delegate work outside it are outside this cleanup.
+The direct custom stop helper, if used, must also exit before confirmed
+completion. Custom commands must not delegate delayed signals to other
+processes; erlexec cannot make their use of numeric PIDs safe.
 
 Linux can confirm a group with only unreaped zombies when procfs exposes the
 full PID namespace, the fork count is stable across the scan, and pidfds
