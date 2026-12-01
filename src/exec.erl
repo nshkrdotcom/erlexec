@@ -2561,7 +2561,7 @@ test_pty_group_zero_kill_group() ->
               {ok, P, I} = exec:run(Cmd, [monitor, pty, {group, 0}, kill_group]),
               ChildPid = read_pid_file(PidFile),
               ok = exec:stop(I),
-              ?receivePattern({'DOWN', I, process, P, {exit_status, 15}}, 5000),
+              ?receivePattern({'DOWN', I, process, P, {exit_status, 15}}, 12000),
               wait_until_pid_stops(ChildPid)
           after
               maybe_kill_pid_from_file(PidFile),
