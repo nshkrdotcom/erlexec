@@ -318,8 +318,9 @@ Command options:
 - `kill_group`
   : Terminate the command's process group at process exit. A new group is
     created if no group is specified. For a group leader started by erlexec,
-    completion waits for group disappearance: SIGTERM, the `kill_timeout`
-    grace period if needed, then SIGKILL and a bounded confirmation interval.
+    completion waits for confirmation that all group members have exited.
+    The port sends SIGTERM, allows the `kill_timeout` grace period if needed,
+    then sends SIGKILL and allows a bounded confirmation interval.
     If cleanup cannot be confirmed, the exit reason is
     `{group_cleanup_failed, Status}`, where `Status` is the original native
     wait status (or -1 if unknown). See the README for limits. This option
@@ -1312,19 +1313,14 @@ wait_for_ospid_exit(OsPid, Pid, OutAcc, ErrAcc) ->
       wait_for_ospid_exit(OsPid, Pid, [Data | OutAcc], ErrAcc);
     {stderr, OsPid, Data} ->
       wait_for_ospid_exit(OsPid, Pid, OutAcc, [Data | ErrAcc]);
-    {'DOWN', OsPid, process, Pid, normal} ->
-      {ok, sync_res(OutAcc, ErrAcc)};
-    {'DOWN', OsPid, process, Pid, noproc} ->
-      {ok, sync_res(OutAcc, ErrAcc)};
-    {'DOWN', OsPid, process, Pid, {exit_status,_}=R} ->
-      {error, [R | sync_res(OutAcc, ErrAcc)]};
-    {'DOWN', OsPid, process, Pid, {group_cleanup_failed,_}=R} ->
-      {error, [R | sync_res(OutAcc, ErrAcc)]};
-    {'DOWN', OsPid, process, Pid, {{group_cleanup_failed,_}=R, Stats}} when is_map(Stats) ->
-      {error, [R, {stats, Stats} | sync_res(OutAcc, ErrAcc)]};
-    {'DOWN', OsPid, process, Pid, port_closed} ->
-      {error, [port_closed | sync_res(OutAcc, ErrAcc)]}
+    {'DOWN', OsPid, process, Pid, {Reason, Stats}} when is_map(Stats) ->
+      sync_result(Reason, [{stats, Stats} | sync_res(OutAcc, ErrAcc)]);
+    {'DOWN', OsPid, process, Pid, Reason} ->
+      sync_result(Reason, sync_res(OutAcc, ErrAcc))
   end.
+
+sync_result(normal, Output) -> {ok, Output};
+sync_result(Reason, Output) -> {error, [Reason | Output]}.
 
 sync_res([], []) -> [];
 sync_res([], L)  -> [{stderr, lists:reverse(L)}];
@@ -1957,11 +1953,6 @@ exec_test_() ->
       ?tt(test_env()),
       ?tt(test_kill_timeout()),
       ?tt(test_setpgid()),
-      ?tt(test_kill_group_cleanup(0, false)),
-      ?tt(test_kill_group_cleanup(7, false)),
-      ?tt(test_kill_group_cleanup(0, true)),
-      ?tt(test_kill_group_descendant()),
-      ?tt(test_kill_group_unconfirmed()),
       ?tt(test_kill_group_with_arbitrary_group()),
       ?tt(test_kill_group_with_nonzero_group()),
       ?tt(test_pty()),
@@ -2198,11 +2189,30 @@ test_setpgid() ->
   ?receivePattern({'DOWN',_,process, P1, {exit_status, 15}}, 5000),
   ?receivePattern({'DOWN',_,process, P2, {exit_status, 15}}, 5000).
 
+kill_group_test_() ->
+  {setup,
+    fun() -> {ok, Pid} = exec:start(), Pid end,
+    fun(Pid) -> gen_server:stop(Pid) end,
+    [
+      ?tt(test_kill_group_cleanup(0, exit)),
+      ?tt(test_kill_group_cleanup(7, exit)),
+      ?tt(test_kill_group_cleanup(0, stop)),
+      ?tt(test_kill_group_cleanup(0, watchdog)),
+      ?tt(test_kill_group_descendant(resistant, 1)),
+      ?tt(test_kill_group_descendant(cooperative, 4)),
+      ?tt(test_kill_group_descendant(resistant, 0)),
+      ?tt(test_kill_group_unconfirmed()),
+      ?tt(test_kill_group_pty_and_manage()),
+      ?tt(test_kill_group_owner_death()),
+      ?tt(test_kill_group_custom_stop())
+    ]}.
+
 %% Use a separately managed group member so the port can reap it even on hosts
 %% whose PID 1 does not reap orphaned zombies. Readiness precedes leader exit.
-test_kill_group_cleanup(Code, Stop) ->
+test_kill_group_cleanup(Code, Action) ->
+  Watchdog = case Action of watchdog -> 1500; _ -> 12000 end,
   {ok, Leader, Gid} = exec:run(["/bin/sh", "-c", "read go; exit " ++ integer_to_list(Code)],
-    [stdin, monitor, {group, 0}, kill_group, {kill_timeout, 1}, {timeout, 12000}]),
+    [stdin, monitor, {group, 0}, kill_group, {kill_timeout, 1}, {timeout, Watchdog}]),
   {ok, Other, OtherPid} = exec:run(["/bin/sh", "-c", "read go"], [stdin, monitor, {group, 0}, {timeout, 12000}]),
   try
     {ok, Member, MemberPid} = exec:run(["/bin/sh", "-c", "trap '' TERM; echo ready; read go"],
@@ -2210,9 +2220,12 @@ test_kill_group_cleanup(Code, Stop) ->
     try
       ?receiveBytes({stdout, MemberPid, <<"ready\n">>}, 5000),
       Started = erlang:monotonic_time(millisecond),
-      case Stop of
-        true  -> ok = exec:stop(Gid);
-        false -> ok = exec:send(Leader, <<"go\n">>)
+      case Action of
+        stop ->
+          ok = exec:stop(Gid),
+          ok = exec:stop(Gid);
+        watchdog -> ok;
+        exit -> ok = exec:send(Leader, <<"go\n">>)
       end,
       %% The leader must remain tracked throughout descendant termination.
       receive
@@ -2220,7 +2233,11 @@ test_kill_group_cleanup(Code, Stop) ->
       after 200 -> ok
       end,
       ?assert(lists:member(Gid, exec:which_children())),
-      Expected = case Code of 0 -> normal; _ -> {exit_status, Code bsl 8} end,
+      Expected = case {Action, Code} of
+        {exit, 0} -> normal;
+        {exit, _} -> {exit_status, Code bsl 8};
+        _         -> {exit_status, 15}
+      end,
       ?receivePattern({'DOWN', Gid, process, Leader, Expected}, 6000),
       ?assert(erlang:monotonic_time(millisecond) - Started >= 900),
       ?assertNot(os_pid_running(MemberPid)),
@@ -2228,20 +2245,23 @@ test_kill_group_cleanup(Code, Stop) ->
       ?assert(os_pid_running(OtherPid)),
       ?assertNot(lists:member(Gid, exec:which_children()))
     after
-      catch exec:send(Member, <<"go\n">>)
+      release_group_test_child(Member)
     end
   after
-    catch exec:send(Leader, <<"go\n">>),
-    catch exec:send(Other, <<"go\n">>)
+    release_group_test_child(Leader),
+    release_group_test_child(Other)
   end.
 
-%% Reproduce #212 with an actual descendant, not a separate exec:run/2 task.
-%% The background shell installs SIGTERM=SIG_IGN before announcing readiness;
-%% exec preserves that disposition. Its finite sleep makes the fixture bounded.
-test_kill_group_descendant() ->
-  Cmd = "sh -c 'trap \"\" TERM; echo ready $$; exec sleep 8' & read go; exit 0",
+%% The child installs its disposition before announcing readiness. Its finite
+%% sleep bounds the fixture if the port fails to clean it up.
+test_kill_group_descendant(Disposition, Grace) ->
+  ChildCmd = case Disposition of
+    resistant -> "trap \"\" TERM; echo ready $$; exec sleep 8";
+    cooperative -> "trap \"exit 0\" TERM; echo ready $$; sleep 8"
+  end,
+  Cmd = "sh -c '" ++ ChildCmd ++ "' & read go; echo final",
   {ok, Leader, Gid} = exec:run(["/bin/sh", "-c", Cmd],
-    [stdin, stdout, monitor, {group, 0}, kill_group, {kill_timeout, 1}, {timeout, 12000}]),
+    [stdin, stdout, monitor, {group, 0}, kill_group, {kill_timeout, Grace}, {timeout, 12000}]),
   try
     Child = receive
       {stdout, Gid, <<"ready ", Rest/binary>>} ->
@@ -2249,11 +2269,21 @@ test_kill_group_descendant() ->
     after 5000 -> erlang:error(descendant_not_ready)
     end,
     ?assert(os_pid_running(Child)),
+    Start = erlang:monotonic_time(millisecond),
     ok = exec:send(Leader, <<"go\n">>),
+    receive
+      {stdout, Gid, <<"final\n">>} -> ok;
+      {'DOWN', Gid, process, Leader, Reason} -> erlang:error({exit_before_output, Reason})
+    after 5000 -> erlang:error(missing_final_output)
+    end,
     ?receivePattern({'DOWN', Gid, process, Leader, normal}, 7000),
-    ?assertNot(os_pid_running(Child))
+    ?assertNot(os_pid_running(Child)),
+    case Disposition of
+      cooperative -> ?assert(erlang:monotonic_time(millisecond) - Start < 4000);
+      resistant -> ok
+    end
   after
-    catch exec:send(Leader, <<"go\n">>)
+    release_group_test_child(Leader)
   end.
 
 %% The port's own group must not be signaled, and cannot be confirmed empty.
@@ -2264,9 +2294,69 @@ test_kill_group_unconfirmed() ->
   {ok, Pid, OsPid} = exec:run(["/bin/sh", "-c", "exit 0"],
     [monitor, {group, Gid}, kill_group]),
   ?receivePattern({'DOWN', OsPid, process, Pid, {group_cleanup_failed, 0}}, 5000),
-  ?assertEqual({error, [{group_cleanup_failed, 0}]},
-    exec:run(["/bin/sh", "-c", "exit 0"], [sync, {group, Gid}, kill_group])),
+  ?assertMatch({error, [{group_cleanup_failed, 1792}, {stats, #{}}, {stdout, [<<"final\n">>]}]},
+    exec:run(["/bin/sh", "-c", "echo final; exit 7"], [sync, stdout, stats, {group, Gid}, kill_group])),
+  Trapping = process_flag(trap_exit, true),
+  try
+    {ok, Linked, _} = exec:run_link(["/bin/sh", "-c", "exit 0"],
+      [{group, Gid}, kill_group, {success_exit_code, 7}]),
+    ?receivePattern({'EXIT', Linked, {group_cleanup_failed, 0}}, 5000)
+  after
+    process_flag(trap_exit, Trapping)
+  end,
   ?assertEqual({ok, []}, exec:run(["/bin/sh", "-c", "exit 0"], [sync])).
+
+test_kill_group_pty_and_manage() ->
+  ?assertMatch({ok, [{stats, #{}}, {stdout, [<<"/dev/", _/binary>>]}]},
+    exec:run("tty", [stdin, stdout, pty, sync, stats, kill_group, {kill_timeout, 0}])),
+  ?assertEqual({error, badarg}, exec:manage(exec_port_os_pid(whereis(exec)), [kill_group])).
+
+test_kill_group_owner_death() ->
+  Test = self(),
+  {Caller, Ref} = spawn_monitor(fun() ->
+    {ok, _, Gid} = exec:run_link(["/bin/sh", "-c", "echo ready; read go"],
+      [stdin, {stdout, Test}, kill_group, {kill_timeout, 1}, {timeout, 12000}]),
+    Test ! {owner_group, Gid},
+    receive quit -> exit(cancelled) end
+  end),
+  Gid = receive
+    {owner_group, Id} -> Id
+  after 5000 -> erlang:error(owner_not_ready)
+  end,
+  try
+    ?receiveBytes({stdout, Gid, <<"ready\n">>}, 5000),
+    {ok, Member, MemberPid} = exec:run(["/bin/sh", "-c", "trap '' TERM; echo ready; read go"],
+      [stdin, stdout, monitor, {group, Gid}, {timeout, 12000}]),
+    try
+      ?receiveBytes({stdout, MemberPid, <<"ready\n">>}, 5000),
+      Caller ! quit,
+      ?receivePattern({'DOWN', Ref, process, Caller, cancelled}, 5000),
+      ?receivePattern({'DOWN', MemberPid, process, Member, {exit_status, 9}}, 5000),
+      ?assertNot(os_pid_running(MemberPid))
+    after
+      release_group_test_child(Member)
+    end
+  after
+    Caller ! quit
+  end.
+
+test_kill_group_custom_stop() ->
+  {ok, Leader, Gid} = exec:run(["/bin/sh", "-c", "trap 'echo custom; exit 7' USR1; echo ready; read go"],
+    [stdin, stdout, monitor, kill_group, {kill_timeout, 1}, {timeout, 12000},
+     {kill, "kill -USR1 $CHILD_PID"}]),
+  try
+    ?receiveBytes({stdout, Gid, <<"ready\n">>}, 5000),
+    ok = exec:stop(Gid),
+    ?receiveBytes({stdout, Gid, <<"custom\n">>}, 5000),
+    ?receivePattern({'DOWN', Gid, process, Leader, {exit_status, 1792}}, 5000)
+  after
+    release_group_test_child(Leader)
+  end.
+
+release_group_test_child(Pid) ->
+  try exec:send(Pid, <<"go\n">>)
+  catch exit:_ -> ok
+  end.
 
 test_kill_group_with_arbitrary_group() ->
   % Regression test: Verify that kill_group with an arbitrary group doesn't kill the port
@@ -2282,9 +2372,9 @@ test_kill_group_with_arbitrary_group() ->
 test_kill_group_with_nonzero_group() ->
   % Verify that kill_group with a non-zero group doesn't kill the port.
   % The returned error is due to the fact that the child process doesn't have
-  % permissions to set group ID to 100.
+  % ability to join a nonexistent group. Use an ID outside supported PID ranges.
   ?AssertMatch({error, [{exit_status, 256}]},
-    exec:run("sleep 1", [stdout, {group, 100}, kill_group, sync])).
+    exec:run("sleep 1", [stdout, {group, 16#7ffffffe}, kill_group, sync])).
 
 test_pty() ->
   ?AssertMatch({error,[{exit_status,256},{stdout,[<<"not a tty\n">>]}]},

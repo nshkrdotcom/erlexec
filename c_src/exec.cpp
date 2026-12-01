@@ -337,24 +337,18 @@ int main(int argc, char* argv[])
 
   // Main processing loop
   auto next_group_check = std::chrono::steady_clock::now();
+  bool group_checks = false;
   while (!terminated) {
 
     double  wakeup = SLEEP_TIMEOUT_SEC;
     TimeVal now(TimeVal::NOW);
 
-    // SIGCHLD does not report the deaths of unrelated grandchildren. Also,
-    // continuous output/commands can keep poll from ever timing out.
-    bool group_checks = false;
-    for (auto& it : children)
-      if (it.second.kill_group) { group_checks = true; break; }
-    if (group_checks) {
-      auto tick = std::chrono::steady_clock::now();
-      if (tick >= next_group_check) {
-        next_group_check = tick + std::chrono::milliseconds(100);
-        if (check_children(now, terminated, pipe_valid) < 0) break;
-      }
-      wakeup = 0.1;
+    auto tick = std::chrono::steady_clock::now();
+    if (group_checks && tick >= next_group_check) {
+      next_group_check = tick + std::chrono::milliseconds(100);
+      if (check_children(now, terminated, pipe_valid) < 0) break;
     }
+    group_checks = false;
 
     fdhandler.clear();
     fdhandler.append_read_fd(eis.read_handle(), FdType::COMMAND);  // Erlang communication pipe
@@ -362,6 +356,7 @@ int main(int argc, char* argv[])
     // Set up all stdout/stderr input streams that we need to monitor and redirect to Erlang
     for (auto &it: children) {
       it.second.include_stream_fd(fdhandler);
+      group_checks |= it.second.kill_group;
       if (!it.second.deadline.zero())
         wakeup = std::max(0.1, std::min(wakeup, it.second.deadline.diff(now)));
       // Fold the {timeout, Ms} watchdog deadline into the wakeup calculation too, or a
@@ -371,6 +366,9 @@ int main(int argc, char* argv[])
         wakeup = std::max(0.1, std::min(wakeup, it.second.run_deadline.diff(now)));
     }
 
+    // Descendants outside our wait set cannot deliver SIGCHLD. Check the
+    // cleanup and stop deadlines even when other descriptors stay ready.
+    if (group_checks) wakeup = std::min(wakeup, 0.1);
     if (terminated || wakeup < 0) break;
 
     // Fix potential integer overflow in timeout calculations
@@ -976,60 +974,31 @@ int finalize()
   if (finalize_group_isolated)
     kill(0, SIGTERM); // Kill all children in our process group
 
-  TimeVal now(TimeVal::NOW);
-  TimeVal deadline(now, FINALIZE_DEADLINE_SEC, 0);
+  using Clock = std::chrono::steady_clock;
+  auto deadline = Clock::now() + std::chrono::seconds(FINALIZE_DEADLINE_SEC);
+  FdHandler fdhandler;
+  while (!children.empty() && Clock::now() < deadline) {
+    TimeVal now(TimeVal::NOW);
+    bool term = false;
+    check_children(now, term, pipe_valid);
 
-  while (!children.empty()) {
-    now.now();
-    if (!children.empty() || !exited_children.empty()) {
-      bool term = false;
-      check_children(now, term, pipe_valid);
+    for (auto it = children.begin(); it != children.end();) {
+      auto& child = (it++)->second;
+      stop_child(child, 0, now, false);
     }
+    if (children.empty()) break;
 
-    for(auto it=children.begin(), end=children.end(); it != end; ++it)
-      stop_child(it->second, 0, now, false);
-
-    // Check if we need to kill the custom kill commands, but give then enough
-    // time to execute the kill action.
-    for(auto it=transient_pids.begin(), end=transient_pids.end(); it != end; ++it) {
-      auto& pid_deadline = it->second.second;
-      if ((now - pid_deadline).millisec() < 100)
-        continue;
-      if (child_exists(it->first))
-        erl_exec_kill(it->first, SIGKILL, SRCLOC);
-      transient_pids.erase(it);
-    }
-
-    if (children.empty())
+    // Revisit deadlines even when no direct child delivers SIGCHLD.
+    fdhandler.clear();
+    fdhandler.append_read_fd(sigchld_pipe[0], FdType::SIGCHILD, true);
+    TimeVal timeout(0, 100000);
+    int cnt = fdhandler.wait_for_event(timeout);
+    if (cnt < 0 && errno != EINTR) {
+      DEBUG(true, "Error waiting for children during shutdown: %s", strerror(errno));
       break;
-
-    FdHandler fdhandler;
-
-    while (true) {
-      TimeVal timeout(TimeVal::NOW);
-      if (deadline < timeout)
-        break;
-
-      int cnt;
-
-      fdhandler.clear();
-      fdhandler.append_read_fd(sigchld_pipe[0], FdType::SIGCHILD, true);
-      // Revisit stop/cleanup deadlines even without SIGCHLD from descendants.
-      TimeVal ts(0, 100000);
-      if (deadline - timeout < ts) ts = deadline - timeout;
-      while ((cnt = fdhandler.wait_for_event(ts)) < 0 && errno == EINTR);
-
-      if (cnt < 0) {
-        DEBUG(true, "Error in finalizing pselect(2): %s", strerror(errno));
-        break;
-      }
-      else if (cnt) {
-        if (fdhandler.is_readable(FdType::SIGCHILD))
-          if (!process_sigchld())
-            break;
-      }
-      break; // Re-check children and their deadlines in the outer loop.
     }
+    if (cnt > 0 && fdhandler.is_readable(FdType::SIGCHILD) && !process_sigchld())
+      break;
   }
 
   DEBUG(debug, "Exiting (%d)", old_terminated);

@@ -480,6 +480,7 @@ struct CmdInfo {
   bool            group_cleanup_failed = false;
   int             group_signal = 0;    // Last group termination signal attempted (TERM/KILL)
   std::chrono::steady_clock::time_point group_deadline; // Grace / confirmation deadline
+  std::chrono::steady_clock::time_point group_next_check;
   bool            graph_group = false; // Indicates this pid is part of a graph's process group:
                                        // on *abnormal* exit only (signaled, or non-zero exit code),
                                        // kill the rest of the group. Unlike kill_group, does NOT

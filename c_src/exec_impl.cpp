@@ -6,9 +6,15 @@
 #include <fcntl.h>
 #ifdef __linux__
 #include <dirent.h>
+#include <linux/magic.h>
+#include <mntent.h>
+#include <poll.h>
+#include <sys/syscall.h>
+#include <sys/vfs.h>
+#include <fstream>
+#include <memory>
 #elif defined(__APPLE__)
-#include <sys/sysctl.h>
-#include <sys/proc.h>
+#include <libproc.h>
 #endif
 
 namespace ei {
@@ -585,7 +591,8 @@ void process_pid_output(CmdInfo& ci, int stream_id, int maxsize)
 
   if (fd >= 0) {
     for(int got=0, n=sizeof(buf); got < maxsize && n == sizeof(buf); got += n) {
-      while ((n = read(fd, buf, sizeof(buf))) < 0 && errno == EINTR);
+      auto want = std::min(maxsize - got, static_cast<int>(sizeof(buf)));
+      while ((n = read(fd, buf, want)) < 0 && errno == EINTR);
       DEBUG(debug > 1, "Read %d bytes from pid %d's %s (fd=%d): %s",
           n, ci.cmd_pid, stream_name(stream_id), fd, n > 0 ? "ok" : strerror(errno));
       if (n > 0) {
@@ -1356,6 +1363,14 @@ static int kill_stop_target(CmdInfo& ci, int sig, int transId, bool notify)
   return kill_child(ci.cmd_pid, sig, transId, notify);
 }
 
+static void set_stop_deadline(CmdInfo& ci, const TimeVal& now)
+{
+  if (ci.kill_group)
+    ci.group_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(ci.kill_timeout);
+  else
+    ci.deadline.set(now, ci.kill_timeout);
+}
+
 //------------------------------------------------------------------------------
 int stop_child(CmdInfo& ci, int transId, const TimeVal& now, bool notify)
 {
@@ -1364,19 +1379,19 @@ int stop_child(CmdInfo& ci, int transId, const TimeVal& now, bool notify)
   // Cleanup owns the unreaped leader after exit; repeated stops must not
   // restart the grace period, override its status or signal a released PID.
   if (ci.group_exited || exited_children.find(ci.cmd_pid) != exited_children.end() || ci.sigkill) {
-    if (notify) send_ok(transId);
+    if (notify && ci.kill_group) send_ok(transId);
     return 0;
   }
 
   if (ci.kill_cmd_pid > 0 || ci.sigterm) {
     // There was already an attempt to kill it.
-    if (ci.group_signal == SIGTERM ? std::chrono::steady_clock::now() >= ci.group_deadline
-                                 : now.diff(ci.deadline) > 0) {
+    if (ci.kill_group ? std::chrono::steady_clock::now() >= ci.group_deadline
+                      : now.diff(ci.deadline) > 0) {
       DEBUG(debug,
           "PID %d: more than %ds elapsed since the kill attempt by pid %d: executing SIGKILL",
           ci.cmd_pid, KILL_TIMEOUT_SEC, ci.kill_cmd_pid);
       kill_stop_target(ci, SIGKILL, 0, false);
-      if (ci.kill_cmd_pid > 0)
+      if (ci.kill_cmd_pid > 0 && exited_children.find(ci.kill_cmd_pid) == exited_children.end())
         erl_exec_kill(ci.kill_cmd_pid, SIGKILL, SRCLOC);
 
       ci.sigkill = true;
@@ -1409,10 +1424,10 @@ int stop_child(CmdInfo& ci, int transId, const TimeVal& now, bool notify)
          ci.kill_cmd.c_str(), err.c_str());
 
     if (ci.kill_cmd_pid > 0) {
-      ci.deadline.set(now, ci.kill_timeout);
+      set_stop_deadline(ci, now);
       DEBUG(debug, "Set kill deadline for pid %d of %ds (for being killed by custom command's pid %d)",
           ci.cmd_pid, ci.kill_timeout, ci.kill_cmd_pid);
-      transient_pids[ci.kill_cmd_pid] = std::make_pair(ci.cmd_pid, ci.deadline);
+      transient_pids[ci.kill_cmd_pid] = std::make_pair(ci.cmd_pid, TimeVal(now, ci.kill_timeout, 0));
       if (notify) send_ok(transId);
       return 0;
     } else {
@@ -1426,15 +1441,21 @@ int stop_child(CmdInfo& ci, int transId, const TimeVal& now, bool notify)
   }
 
   if (use_kill) {
+    if (ci.kill_group) {
+      set_stop_deadline(ci, now);
+      ci.sigterm = true;
+      return kill_stop_target(ci, SIGTERM, transId, notify);
+    }
+
     // Use SIGTERM / SIGKILL to nuke the pid
-    pid_t       pid  = ci.kill_group && owned_group(ci) ? -ci.cmd_gid : ci.cmd_pid;
-    const char* spid = pid < 0 ? "gid" : "pid";
+    pid_t pid = ci.cmd_pid;
+    const char* spid = "pid";
     int         n;
-    if (!ci.sigterm && (n = kill_stop_target(ci, SIGTERM, transId, notify)) == 0) {
+    if (!ci.sigterm && (n = kill_child(pid, SIGTERM, transId, notify)) == 0) {
       DEBUG(debug, "Sent SIGTERM to %s %d (timeout=%ds)",
           spid, abs(pid), ci.kill_timeout);
       ci.deadline.set(now, ci.kill_timeout);
-    } else if (!ci.sigkill && (n = kill_stop_target(ci, SIGKILL, 0, false)) == 0) {
+    } else if (!ci.sigkill && (n = kill_child(pid, SIGKILL, 0, false)) == 0) {
       DEBUG(debug, "Sent SIGKILL to %s %d", spid, abs(pid));
       ci.deadline.clear();
       ci.sigkill = true;
@@ -1444,14 +1465,10 @@ int stop_child(CmdInfo& ci, int transId, const TimeVal& now, bool notify)
       ci.deadline.clear();
       ci.sigkill = true;
       DEBUG(debug, "Failed to kill %s %d - leaving a zombie", spid, abs(pid));
-      // Group ownership must survive signal errors. A failed signal is not
-      // evidence of death. Leave the entry for the normal exit/cleanup path.
-      if (!ci.kill_group) {
-        auto it = children.find(ci.cmd_pid);
-        if (it != children.end())
-          erase_child(it);
-        return n;
-      }
+      auto it = children.find(ci.cmd_pid);
+      if (it != children.end())
+        erase_child(it);
+      return n;
     }
     ci.sigterm = true;
     return n;
@@ -1470,8 +1487,7 @@ void stop_child(pid_t pid, int transId, const TimeVal& now)
     return;
   }
   if (it->second.kill_group) check_child_exit(pid);
-  if (!it->second.group_exited && exited_children.find(pid) == exited_children.end() &&
-      (n = erl_exec_kill(pid, 0, SRCLOC)) < 0) {
+  if (!it->second.kill_group && (n = erl_exec_kill(pid, 0, SRCLOC)) < 0) {
     send_error_str(transId, false, "pid not alive (err: %d)", n);
     return;
   }
@@ -1577,12 +1593,21 @@ int check_children(const TimeVal& now, bool& isTerminated, bool notify)
     MapKillPidT::iterator j;
 
     if (i != children.end()) {
-      for(int stream_id=STDOUT_FILENO; stream_id <= STDERR_FILENO; ++stream_id)
-        process_pid_output(i->second, stream_id, std::numeric_limits<int>::max());
+      for (int stream_id = STDOUT_FILENO; stream_id <= STDERR_FILENO; ++stream_id) {
+        int fd = i->second.stream_fd[stream_id];
+        if (fd < 0) continue;
+        int pending = std::numeric_limits<int>::max();
+        // An unconfirmed group may still be writing. Drain the queued output
+        // without chasing a live writer after the confirmation deadline.
+        if (i->second.group_cleanup_failed && ioctl(fd, FIONREAD, &pending) < 0)
+          pending = 4096;
+        process_pid_output(i->second, stream_id, pending);
+      }
       // Override status code if termination was requested by Erlang (but NOT if the kill
       // was instead triggered by our own {timeout, Ms} watchdog -- that should still be
       // reported as an abnormal exit, not masked to a clean 0/normal status).
       PidStatusT ps(it->first,
+        i->second.kill_group ? it->second :
         (i->second.sigterm && !i->second.timed_out)
         ? 0 // Override status code if termination was requested by Erlang
         : i->second.success_code && !it->second
@@ -1609,9 +1634,7 @@ int check_children(const TimeVal& now, bool& isTerminated, bool notify)
           return -1;
         }
       }
-      if (notify && send_pid_status_term(
-          i->second.group_cleanup_failed ? PidStatusT(it->first, it->second) : ps,
-          i->second.group_cleanup_failed) < 0) {
+      if (notify && send_pid_status_term(ps, i->second.group_cleanup_failed) < 0) {
         isTerminated = 1;
         return -1;
       }
@@ -1622,7 +1645,7 @@ int check_children(const TimeVal& now, bool& isTerminated, bool notify)
       // clear its kill_cmd_pid value
       auto cmd_pid = j->second.first;
       i = children.find(cmd_pid);
-      if (i != children.end()) {
+      if (i != children.end() && i->second.kill_cmd_pid == it->first) {
         i->second.kill_cmd_pid = 0;     // Since this command is no longer alive
         i->second.sigterm      = true;  // Since we already made an attempt to kill
       }
@@ -1660,87 +1683,145 @@ static pid_t reap_pid(
   return ret;
 }
 
-// A process-table query is only an optimization: it can be incomplete or race
-// with fork(). Never infer successful cleanup from this query. The final
-// kernel group-existence check, after releasing the anchor, must return ESRCH.
-static bool group_has_no_other_members(pid_t gid, pid_t leader)
+static bool group_absent(pid_t gid)
 {
-#ifdef __linux__
-  DIR* dir = opendir("/proc");
-  if (!dir) return false;
-  bool alone = true;
-  while (true) {
+  return gid > 1 && gid != getpgrp() &&
+         erl_exec_kill(-gid, 0, SRCLOC) < 0 && errno == ESRCH;
+}
+
+#if defined(__linux__) && defined(SYS_pidfd_open)
+static bool full_proc_view(int fd)
+{
+  struct statfs fs{};
+  if (fstatfs(fd, &fs) < 0 || fs.f_type != PROC_SUPER_MAGIC) return false;
+
+  // Reject an ancestor namespace's procfs and mounts that can hide PIDs.
+  std::ifstream status("/proc/self/status");
+  std::string line;
+  while (std::getline(status, line) && line.compare(0, 6, "NSpid:") != 0) {}
+  if (line.compare(0, 6, "NSpid:") != 0) return false;
+  std::istringstream ns(line.substr(6));
+  pid_t pid, ancestor;
+  if (!(ns >> pid) || pid != getpid() || (ns >> ancestor)) return false;
+
+  FILE* mounts = setmntent("/proc/self/mounts", "r");
+  if (!mounts) return false;
+  int count = 0;
+  bool visible = false;
+  while (const auto* entry = getmntent(mounts)) {
+    if (strcmp(entry->mnt_dir, "/proc") != 0) continue;
+    ++count;
+    visible = strcmp(entry->mnt_type, "proc") == 0 && !hasmntopt(entry, "hidepid");
+  }
+  endmntent(mounts);
+  return count == 1 && visible;
+}
+
+static bool read_fork_count(unsigned long long& count)
+{
+  // Some containers overlay /proc/stat with a synthetic file.
+  struct statfs fs{};
+  if (statfs("/proc/stat", &fs) < 0 || fs.f_type != PROC_SUPER_MAGIC) return false;
+  std::ifstream stat("/proc/stat");
+  std::string line;
+  while (std::getline(stat, line))
+    if (line.compare(0, 10, "processes ") == 0)
+      return bool(std::istringstream(line.substr(10)) >> count);
+  return false;
+}
+
+static bool process_exited(pid_t pid)
+{
+  // A /proc state of Z can describe the main thread of a live process.
+  // A process pidfd becomes readable only after the entire process exits.
+  int fd = syscall(SYS_pidfd_open, pid, 0);
+  if (fd < 0) return false;
+  struct pollfd pfd{fd, POLLIN, 0};
+  int n = poll(&pfd, 1, 0);
+  close(fd);
+  return n == 1 && (pfd.revents & POLLIN);
+}
+#endif
+
+static bool group_has_no_live_members(const CmdInfo& ci)
+{
+#if defined(__linux__) && defined(SYS_pidfd_open)
+  auto close_dir = [](DIR* dir) { closedir(dir); };
+  std::unique_ptr<DIR, decltype(close_dir)> dir(opendir("/proc"), close_dir);
+  unsigned long long before, after;
+  if (!dir || !full_proc_view(dirfd(dir.get())) || !read_fork_count(before))
+    return false;
+
+  // An existing member can fork behind readdir's cursor. Linux publishes
+  // each new task and increments total_forks before it can run. Require
+  // an unchanged count across the scan, even if every observed PID died.
+  for (;;) {
     errno = 0;
-    const dirent* ent = readdir(dir);
-    if (!ent) {
-      if (errno) alone = false;
-      break;
-    }
+    const dirent* ent = readdir(dir.get());
+    if (!ent)
+      return !errno && read_fork_count(after) && before == after;
     char* end;
     long pid = strtol(ent->d_name, &end, 10);
-    if (*end || pid <= 0 || pid > std::numeric_limits<pid_t>::max() || pid == leader)
+    if (*end || pid <= 0 || pid > std::numeric_limits<pid_t>::max() || pid == ci.cmd_pid)
       continue;
     pid_t pgid = getpgid(static_cast<pid_t>(pid));
-    if (pgid == gid || (pgid < 0 && errno != ESRCH)) {
-      alone = false;
-      break;
-    }
+    if ((pgid == ci.cmd_gid && !process_exited(static_cast<pid_t>(pid))) ||
+        (pgid < 0 && errno != ESRCH))
+      return false;
   }
-  closedir(dir);
-  return alone;
 #elif defined(__APPLE__)
-  int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PGRP, gid};
-  size_t bytes = 0;
-  if (sysctl(mib, 4, nullptr, &bytes, nullptr, 0) < 0) return false;
-  std::vector<struct kinfo_proc> procs(bytes / sizeof(struct kinfo_proc) + 1);
-  bytes = procs.size() * sizeof(struct kinfo_proc);
-  if (sysctl(mib, 4, procs.data(), &bytes, nullptr, 0) < 0) return false;
-  for (size_t i = 0; i < bytes / sizeof(struct kinfo_proc); ++i)
-    if (procs[i].kp_proc.p_pid != leader) return false;
-  return true;
+  // libproc captures group membership under the kernel process-list lock.
+  // A full buffer could be truncated. A remaining member of unknown state
+  // requires the bounded fallback below.
+  pid_t pids[2]{};
+  errno = 0;
+  int bytes = proc_listpids(PROC_PGRP_ONLY, ci.cmd_gid, pids, sizeof(pids));
+  return bytes == 0 ? errno == 0 :
+         bytes == sizeof(pid_t) && pids[0] == ci.cmd_pid;
 #else
-  // No portable API enumerates a group. Fall back to the bounded grace period.
-  (void)gid;
-  (void)leader;
+  (void)ci;
   return false;
 #endif
 }
 
-static bool group_absent(pid_t gid)
-{
-  return gid > 1 && erl_exec_kill(-gid, 0, SRCLOC) < 0 && errno == ESRCH;
-}
-
-// Called only after observing a direct child's exit without reaping it. The
-// retained child pins an owned group ID; an explicitly joined group is pinned
-// only if the exited child is still a member. Never signal after wait4/waitpid.
+// A direct child's PID stays reserved until reap. For a joined group, the
+// unreaped child must still be a member to pin the group. Keep the anchor
+// through the final signal and every confirmation attempt.
 static void advance_group_cleanup(CmdInfo& ci)
 {
   const pid_t gid = ci.cmd_gid;
   const bool safe = gid > 1 && gid != getpgrp() &&
                     (owned_group(ci) || getpgid(ci.cmd_pid) == gid);
-  if (safe && !group_absent(gid)) {
+  bool confirmed = group_absent(gid);
+  auto now = std::chrono::steady_clock::now();
+  if (safe && !confirmed) {
+    if (now < ci.group_next_check) return;
     if (ci.group_signal == 0) {
-      erl_exec_kill(-gid, SIGTERM, SRCLOC);
+      if (kill_child(-gid, SIGTERM, 0, false) < 0)
+        DEBUG(debug, "SIGTERM to group %d failed; still checking for exit", gid);
       record_group_signal(ci, SIGTERM);
     }
-    if (!group_has_no_other_members(gid, ci.cmd_pid)) {
-      if (std::chrono::steady_clock::now() < ci.group_deadline)
-        return;
-      if (ci.group_signal == SIGTERM) {
-        erl_exec_kill(-gid, SIGKILL, SRCLOC);
+    confirmed = group_has_no_live_members(ci);
+    now = std::chrono::steady_clock::now();
+    if (!confirmed) {
+      if (now >= ci.group_deadline && ci.group_signal == SIGTERM) {
+        if (kill_child(-gid, SIGKILL, 0, false) < 0)
+          DEBUG(debug, "SIGKILL to group %d failed; still checking for exit", gid);
         record_group_signal(ci, SIGKILL);
+      }
+      if (now < ci.group_deadline) {
+        ci.group_next_check = now + std::chrono::milliseconds(100);
         return;
       }
     }
   }
 
-  // Reap exactly once, retaining the original wait status and rusage. The
-  // group ID can be recycled from this point: only a read-only probe is safe.
   int status = -1;
   pid_t ret = reap_pid(ci.cmd_pid, status, ci.want_stats, ci.last_rusage, ci.have_rusage);
   if (ret == 0) return;
-  ci.group_cleanup_failed = ret != ci.cmd_pid || !group_absent(gid);
+  // After releasing the anchor only an absence probe is safe. This also
+  // lets platforms without a complete process query confirm an empty group.
+  ci.group_cleanup_failed = ret != ci.cmd_pid || !(confirmed || group_absent(gid));
   add_exited_child(ci.cmd_pid, status);
 }
 
@@ -1772,13 +1853,14 @@ void check_child(const TimeVal& now, pid_t pid, CmdInfo& cmd)
       return;
   }
 
-  int n = erl_exec_kill(pid, 0, SRCLOC);
+  int n = cmd.kill_group ? 0 : erl_exec_kill(pid, 0, SRCLOC);
 
   if (n == 0) { // process is alive
     /* If a deadline has been set, and we're over it, wack it. */
-    if (!cmd.deadline.zero() &&
-        (cmd.group_signal == SIGTERM ? std::chrono::steady_clock::now() >= cmd.group_deadline
-                                    : cmd.deadline.diff(now) <= 0)) {
+    if (cmd.kill_group
+          ? (!cmd.sigkill && (cmd.sigterm || cmd.kill_cmd_pid > 0) &&
+             std::chrono::steady_clock::now() >= cmd.group_deadline)
+          : (!cmd.deadline.zero() && cmd.deadline.diff(now) <= 0)) {
       stop_child(cmd, 0, now, false);
       cmd.deadline.clear();
     }
@@ -1818,10 +1900,7 @@ void check_child(const TimeVal& now, pid_t pid, CmdInfo& cmd)
       }
     }
   } else if (n < 0 && errno == ESRCH) {
-    if (cmd.kill_group)
-      check_child_exit(pid);
-    else
-      add_exited_child(pid, -1);
+    add_exited_child(pid, -1);
   }
 }
 
@@ -1849,7 +1928,8 @@ void check_child_exit(pid_t pid)
     do { rc = waitid(P_PID, pid, &info, WEXITED | WNOHANG | WNOWAIT); }
     while (rc < 0 && errno == EINTR);
     if (rc == 0) {
-      if (info.si_pid == pid) {
+      if (info.si_pid == pid &&
+          (info.si_code == CLD_EXITED || info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED)) {
         ci.group_exited = true;
         ci.run_deadline.clear();
         ci.deadline.clear();
@@ -1860,7 +1940,7 @@ void check_child_exit(pid_t pid)
     // child's status, but never signal its group without the identity anchor.
     int status = -1;
     pid_t ret = reap_pid(pid, status, ci.want_stats, ci.last_rusage, ci.have_rusage);
-    if (ret == 0) return;
+    if (ret == 0 || (ret == pid && !WIFEXITED(status) && !WIFSIGNALED(status))) return;
 #else
     int status = -1;
 #endif
@@ -2244,7 +2324,7 @@ int CmdOptions::ei_decode(bool getcmd)
           struct group g;
           char buf[1024];
           struct group* res;
-          if (getgrnam_r(val.c_str(), &g, buf, sizeof(buf), &res) < 0) {
+          if (getgrnam_r(val.c_str(), &g, buf, sizeof(buf), &res) != 0 || !res) {
             m_err << op << " - invalid group name: " << val;
             return -1;
           }
@@ -2390,7 +2470,7 @@ int CmdOptions::ei_decode(bool getcmd)
 
       case KILL_TIMEOUT:
         // {kill_timeout, Timeout::int()}
-        if (eis.decodeInt(m_kill_timeout) < 0 || m_kill_timeout < 0) {
+        if (eis.decodeInt(m_kill_timeout) < 0) {
           m_err << op << " - invalid value";
           return -1;
         }
@@ -2816,6 +2896,10 @@ int CmdOptions::ei_decode(bool getcmd)
   eis.decodeListEnd();
 
   if (m_kill_group) {
+    if (m_kill_timeout < 0) {
+      m_err << "kill_timeout - invalid value";
+      return -1;
+    }
 #ifndef WNOWAIT
     m_err << "kill_group requires waitid(WNOWAIT)";
     return -1;

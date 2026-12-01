@@ -1076,30 +1076,39 @@ The value returned as the process identifier for the given process can be used i
 other commands as the group identifier if you want them to belong to the same
 process group.
 
-With `kill_group`, a newly spawned group leader is retained until cleanup is
-confirmed. erlexec sends `SIGTERM` to the group, waits up to `kill_timeout`
-seconds (default 5) if members remain, then sends `SIGKILL` if necessary.
-The terminal notification is delayed until the group is absent; the original
-leader exit status is preserved (existing explicit-stop status semantics are
-unchanged). A group still present after a further bounded confirmation interval
-(5 seconds), or a group whose identity cannot be safely established, is reported
-as `{group_cleanup_failed, Status}` instead of normal completion. `Status` is the
-original native wait status, or `-1` if unknown. Synchronous execution returns
-`{error, [{group_cleanup_failed, Status} | Output]}` in that case; monitored or
-linked execution uses the same failure reason.
+With `kill_group`, erlexec keeps the unreaped child and its process-group
+identity through cleanup. It sends `SIGTERM`, allows up to `kill_timeout`
+seconds (default 5) for live members to exit, and sends `SIGKILL` when needed.
+After escalation, erlexec allows another five seconds for confirmation.
+`stop/1` acknowledges the request. The terminal notification confirms the
+outcome and preserves the actual leader wait status, including on explicit stop
+and when `success_exit_code` is set. Requested output is delivered first.
 
-Without an explicit `group`, `kill_group` creates an independent group. The
-option requires a child launched by erlexec and `waitid(WNOWAIT)` support; it
-cannot safely guarantee cleanup for an externally managed PID. Use `{group, 0}`
-for an exclusively owned group. Commands explicitly joining a shared group
-should not independently request `kill_group` unless killing that entire group
-is intended. A process group is not a containment boundary for processes which
-leave it. Permission errors, persistent unreaped zombies, restricted process
-visibility or a recycled PGID during the final read-only check may result in an
-unconfirmed outcome. Linux and macOS use process-table queries only to avoid
-waiting the full grace interval when no other members are visible; group
-absence, not the query or signal delivery, is the confirmation criterion.
-Other platforms may wait the full grace and confirmation intervals.
+When cleanup cannot be confirmed, monitored and linked callers receive
+`{group_cleanup_failed, Status}`. `Status` is the raw wait status (for
+example, 1792 for exit code 7), or `-1` when the status is unavailable. Use
+`exec:status/1` to decode a known status. Synchronous calls return
+`{error, [{group_cleanup_failed, Status} | Output]}`. With `stats`, a
+monitor reason is `{{group_cleanup_failed, Status}, Stats}`, and a synchronous
+result includes `{stats, Stats}` before the output entries. Loss of the port
+is reported as `port_closed`.
+
+Without an explicit `group`, `kill_group` creates an independent group, or
+uses the session group created by a PTY. The option requires a child launched
+by erlexec and `waitid(WNOWAIT)` support. Use `{group, 0}` for a new group.
+A command launched into a shared group stops its own PID first and cleans up
+the group at exit only if erlexec can still verify its membership. A process
+that deliberately leaves the group is outside this cleanup.
+
+Linux can confirm a group with only unreaped zombies when procfs exposes the
+full PID namespace, the fork count is stable across the scan, and pidfds
+confirm the observed members have exited. On macOS, a kernel group membership
+query can confirm that the retained child is the sole remaining member. Where
+a complete check is unavailable, erlexec requires a kernel absence check.
+A group with persistent zombies may therefore produce an unconfirmed result
+with restricted procfs or on platforms without Linux pidfds. Live members
+that cannot be signaled or whose exit cannot be verified also produce an
+unconfirmed result.
 
 E.g.:
 
